@@ -61,6 +61,7 @@
 using Concentus.Common;
 using Concentus;
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
 
@@ -101,6 +102,41 @@ namespace Concentus.Common
         private float[] mem = null;
         private float[] sinc_table = null;
         private int sinc_table_length = 0;
+
+        // The sinc tables, shared: a table depends only on the quality, the ratio and the filter length, and is only read once
+        //  built. Of 44.1 kHz to 48 kHz of quality 4 a table is 37 KB; of a server of 1000 streams resampled, each of a table
+        //  of its own was 37 MB of the same numbers, never in a cache, and resampling cost 2.5 times what it did of one.
+        private sealed class SharedTable
+        {
+            public bool Direct;
+            public int Quality, FiltLen, Rate;
+            public float Cutoff;
+            public float[] Table;
+        }
+
+        private static readonly List<SharedTable> SharedTables = new List<SharedTable>();
+        private const int MaxSharedTables = 64;
+
+        // Rate: den_rate of a direct table, oversample of an interpolated one
+        private static float[] SincTable(bool direct, int quality, int filtLen, int rate, float cutoff, Func<float[]> build)
+        {
+            lock (SharedTables)
+            {
+                foreach (var shared in SharedTables)
+                {
+                    if (shared.Direct == direct && shared.Quality == quality && shared.FiltLen == filtLen && shared.Rate == rate && shared.Cutoff == cutoff)
+                        return shared.Table;
+                }
+            }
+            float[] table = build();
+            lock (SharedTables)
+            {
+                // of rates without number, the tables past the first 64 each of its resampler, as before
+                if (SharedTables.Count < MaxSharedTables)
+                    SharedTables.Add(new SharedTable { Direct = direct, Quality = quality, FiltLen = filtLen, Rate = rate, Cutoff = cutoff, Table = table });
+            }
+            return table;
+        }
         private resampler_basic_func resampler_ptr = null;
 
         int in_stride = 0;
@@ -446,22 +482,21 @@ namespace Concentus.Common
 
             if (this.den_rate <= 16 * (this.oversample + 8))
             {
-                int i;
-                if (this.sinc_table == null)
-                    this.sinc_table = new float[this.filt_len * this.den_rate];
-                else if (this.sinc_table_length < this.filt_len * this.den_rate)
+                int filtLen = this.filt_len, denRate = this.den_rate, quality = this.quality;
+                float cutoff = this.cutoff;
+                this.sinc_table = SincTable(true, quality, filtLen, denRate, cutoff, () =>
                 {
-                    this.sinc_table = new float[this.filt_len * this.den_rate];
-                    this.sinc_table_length = this.filt_len * this.den_rate;
-                }
-                for (i = 0; i < this.den_rate; i++)
-                {
-                    int j;
-                    for (j = 0; j < this.filt_len; j++)
+                    float[] table = new float[filtLen * denRate];
+                    for (int i = 0; i < denRate; i++)
                     {
-                        this.sinc_table[i * this.filt_len + j] = sinc(this.cutoff, ((j - (int)this.filt_len / 2 + 1) - ((float)i) / this.den_rate), this.filt_len, QualityMapping.quality_map[this.quality].window_func);
+                        for (int j = 0; j < filtLen; j++)
+                        {
+                            table[i * filtLen + j] = sinc(cutoff, ((j - (int)filtLen / 2 + 1) - ((float)i) / denRate), filtLen, QualityMapping.quality_map[quality].window_func);
+                        }
                     }
-                }
+                    return table;
+                });
+                this.sinc_table_length = this.sinc_table.Length;
 
 #if NET6_0_OR_GREATER
 #if DEBUG
@@ -481,16 +516,16 @@ namespace Concentus.Common
             }
             else
             {
-                int i;
-                if (this.sinc_table == null)
-                    this.sinc_table = new float[this.filt_len * this.oversample + 8];
-                else if (this.sinc_table_length < this.filt_len * this.oversample + 8)
+                int filtLen = this.filt_len, oversample = this.oversample, quality = this.quality;
+                float cutoff = this.cutoff;
+                this.sinc_table = SincTable(false, quality, filtLen, oversample, cutoff, () =>
                 {
-                    this.sinc_table = new float[this.filt_len * this.oversample + 8];
-                    this.sinc_table_length = this.filt_len * this.oversample + 8;
-                }
-                for (i = -4; i < (int)(this.oversample * this.filt_len + 4); i++)
-                    this.sinc_table[i + 4] = sinc(this.cutoff, (i / (float)this.oversample - this.filt_len / 2), this.filt_len, QualityMapping.quality_map[this.quality].window_func);
+                    float[] table = new float[filtLen * oversample + 8];
+                    for (int i = -4; i < (int)(oversample * filtLen + 4); i++)
+                        table[i + 4] = sinc(cutoff, (i / (float)oversample - filtLen / 2), filtLen, QualityMapping.quality_map[quality].window_func);
+                    return table;
+                });
+                this.sinc_table_length = this.sinc_table.Length;
                 this.resampler_ptr = resampler_basic_interpolate_single;
                 /*fprintf (stderr, "resampler uses interpolated sinc table and normalised cutoff %f\n", cutoff);*/
             }
